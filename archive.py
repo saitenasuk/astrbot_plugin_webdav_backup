@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import json
 import os
 from pathlib import Path
@@ -7,8 +8,44 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 from sqlalchemy import select, text
 
+from astrbot.core import sp
 from astrbot.core.backup.constants import KB_METADATA_MODELS, MAIN_DB_MODELS
 from astrbot.core.backup.exporter import AstrBotExporter
+from astrbot.core.utils.astrbot_path import get_astrbot_knowledge_base_path
+
+try:
+    from astrbot.core.backup.constants import resolve_safe_kb_dir
+except ImportError:
+
+    def resolve_safe_kb_dir(kb_root: Path, kb_id: str) -> Path | None:
+        """Resolve a direct, non-symlink child directory for ``kb_id`` under ``kb_root``.
+
+        Args:
+            kb_root: Root directory containing knowledge base storage folders.
+            kb_id: Knowledge base identifier from metadata.
+
+        Returns:
+            Resolved directory path under ``kb_root``, or ``None`` if unsafe.
+        """
+        if (
+            not isinstance(kb_id, str)
+            or not kb_id
+            or kb_id in {".", "..", "kb.db", "kb.db-wal", "kb.db-shm", "kb.db-journal"}
+            or any(ch in kb_id for ch in ("/", "\\", ":", "\x00"))
+        ):
+            return None
+        try:
+            candidate = kb_root / kb_id
+            if candidate.is_symlink():
+                return None
+            resolved = candidate.resolve(strict=False)
+            if resolved.parent != kb_root.resolve(strict=False):
+                return None
+            if resolved.exists() and not resolved.is_dir():
+                return None
+            return resolved
+        except (OSError, ValueError):
+            return None
 
 NAME = "astrbot_plugin_webdav_backup"
 DIRECTORIES = (
@@ -144,6 +181,11 @@ async def create_archive(
     if kb_manager is None:
         raise RuntimeError("知识库管理器尚未就绪")
 
+    if getattr(sp, "db_helper", None) is main_db and callable(
+        getattr(sp, "flush", None)
+    ):
+        await sp.flush()
+
     def emit(payload: dict):
         if on_progress:
             on_progress(payload)
@@ -190,22 +232,136 @@ async def create_archive(
         metadata = await read_tables(kb_manager.kb_db, KB_METADATA_MODELS)
         await asyncio.to_thread(write_json, "databases/kb_metadata.json", metadata)
 
-        kb_items = list(kb_manager.kb_insts.items())
-        for idx, (kb_id, helper) in enumerate(kb_items, start=1):
+        kb_insts = kb_manager.kb_insts or {}
+        kb_targets: list[tuple[str, object | None, Path]] = []
+        seen_kb_ids: set[str] = set()
+        for kb_id, helper in kb_insts.items():
+            seen_kb_ids.add(kb_id)
+            kb_targets.append((kb_id, helper, Path(helper.kb_dir)))
+
+        kb_db_path = getattr(getattr(kb_manager, "kb_db", None), "db_path", None)
+        kb_root = (
+            Path(kb_db_path).parent
+            if isinstance(kb_db_path, (str, Path))
+            else Path(get_astrbot_knowledge_base_path())
+        )
+        for kb_record in metadata.get("knowledge_bases", []):
+            kb_id = kb_record.get("kb_id") if isinstance(kb_record, dict) else None
+            if not kb_id or kb_id in seen_kb_ids:
+                continue
+            kb_dir = resolve_safe_kb_dir(kb_root, kb_id)
+            if kb_dir is None:
+                raise ValueError(f"Unsafe knowledge base ID in metadata: {kb_id!r}")
+            seen_kb_ids.add(kb_id)
+            kb_targets.append((kb_id, None, kb_dir))
+
+        kbs_with_chunks = {
+            doc.get("kb_id")
+            for doc in metadata.get("kb_documents", [])
+            if isinstance(doc, dict) and (doc.get("chunk_count") or 0) > 0
+        }
+
+        docs_params = inspect.signature(exporter._export_kb_documents).parameters
+        docs_supports_kb_dir = (
+            "kb_dir" in docs_params and "expect_documents" in docs_params
+        )
+        faiss_supports_kb_dir = (
+            "kb_dir" in inspect.signature(exporter._export_faiss_index).parameters
+        )
+        media_supports_kb_dir = (
+            "kb_dir" in inspect.signature(exporter._export_kb_media_files).parameters
+        )
+        manifest_supports_exported_kbs = (
+            "exported_kb_dirs"
+            in inspect.signature(exporter._generate_manifest).parameters
+        )
+
+        exported_kb_dirs: dict[str, Path] = {}
+        total_kbs = len(kb_targets)
+        for idx, (kb_id, helper, kb_dir) in enumerate(kb_targets, start=1):
+            exported_kb_dirs[kb_id] = kb_dir
             emit(
                 {
                     "stage": "kb",
-                    "detail": f"正在导出知识库（{idx}/{len(kb_items)}）…",
-                    "percent": round(15.0 + (idx / max(len(kb_items), 1)) * 15.0, 1),
+                    "detail": f"正在导出知识库（{idx}/{total_kbs}）…",
+                    "percent": round(15.0 + (idx / max(total_kbs, 1)) * 15.0, 1),
                     "determinate": True,
                 }
             )
-            documents = await exporter._export_kb_documents(helper)
+            expect_docs = (kb_dir / "index.faiss").exists() or (
+                kb_id in kbs_with_chunks
+            )
+            if docs_supports_kb_dir:
+                documents = await exporter._export_kb_documents(
+                    helper,
+                    kb_dir=kb_dir,
+                    expect_documents=expect_docs,
+                )
+            else:
+                vec_db = (
+                    getattr(helper, "vec_db", None) if helper is not None else None
+                )
+                document_storage = getattr(vec_db, "document_storage", None)
+                if (
+                    document_storage is not None
+                    and getattr(document_storage, "engine", True) is not None
+                ):
+                    docs = await document_storage.get_documents(
+                        metadata_filters={},
+                        offset=0,
+                        limit=None,
+                    )
+                    documents = {"documents": docs}
+                else:
+                    doc_db_path = kb_dir / "doc.db"
+                    if not doc_db_path.is_file():
+                        if expect_docs:
+                            raise FileNotFoundError(
+                                f"Missing knowledge base document store: {doc_db_path}"
+                            )
+                        documents = {"documents": []}
+                    else:
+                        from astrbot.core.db.vec_db.faiss_impl.document_storage import (
+                            DocumentStorage,
+                        )
+
+                        temp_storage = DocumentStorage(str(doc_db_path))
+                        await temp_storage.connect()
+                        try:
+                            docs = await temp_storage.get_documents(
+                                metadata_filters={},
+                                offset=0,
+                                limit=None,
+                            )
+                            documents = {"documents": docs}
+                        finally:
+                            await temp_storage.close()
+
             await asyncio.to_thread(
                 write_json, f"databases/kb_{kb_id}/documents.json", documents
             )
-            await exporter._export_faiss_index(zf, helper, kb_id)
-            await exporter._export_kb_media_files(zf, helper, kb_id)
+
+            if faiss_supports_kb_dir:
+                await exporter._export_faiss_index(zf, helper, kb_id, kb_dir=kb_dir)
+            elif helper is not None:
+                await exporter._export_faiss_index(zf, helper, kb_id)
+            else:
+                index_path = kb_dir / "index.faiss"
+                if index_path.exists():
+                    zf.write(str(index_path), f"databases/kb_{kb_id}/index.faiss")
+
+            if media_supports_kb_dir:
+                await exporter._export_kb_media_files(zf, helper, kb_id, kb_dir=kb_dir)
+            elif helper is not None:
+                await exporter._export_kb_media_files(zf, helper, kb_id)
+            else:
+                media_dir = kb_dir / "medias" / kb_id
+                if media_dir.exists():
+                    for folder, _, files in os.walk(media_dir):
+                        for file in files:
+                            file_path = Path(folder) / file
+                            rel_path = file_path.relative_to(kb_dir).as_posix()
+                            zf.write(str(file_path), f"files/kb_media/{kb_id}/{rel_path}")
 
         emit(
             {
@@ -258,7 +414,37 @@ async def create_archive(
                 "determinate": True,
             }
         )
-        manifest = exporter._generate_manifest(main, metadata, stats)
-        manifest["has_config"] = "config/cmd_config.json" in zf.namelist()
-        manifest["has_knowledge_bases"] = bool(metadata.get("knowledge_bases"))
+        if manifest_supports_exported_kbs:
+            manifest = exporter._generate_manifest(
+                main, metadata, stats, exported_kb_dirs=exported_kb_dirs
+            )
+        else:
+            manifest = exporter._generate_manifest(main, metadata, stats)
+            kb_documents = manifest.setdefault("tables", {}).setdefault(
+                "kb_documents", {}
+            )
+            for kb_id in exported_kb_dirs:
+                kb_documents.setdefault(kb_id, "documents")
+            kb_media = manifest.setdefault("files", {}).setdefault("kb_media", {})
+            for kb_id, kb_dir in exported_kb_dirs.items():
+                if kb_id not in kb_insts:
+                    media_dir = kb_dir / "medias" / kb_id
+                    if media_dir.exists():
+                        media_files = [
+                            file for _, _, files in os.walk(media_dir) for file in files
+                        ]
+                        if media_files:
+                            kb_media[kb_id] = media_files
+
+        namelist = set(zf.namelist())
+        manifest.setdefault(
+            "has_config",
+            "config/cmd_config.json" in namelist
+            or "config/mcp_server.json" in namelist,
+        )
+        manifest.setdefault(
+            "has_knowledge_bases",
+            bool(metadata.get("knowledge_bases"))
+            or bool(manifest.get("tables", {}).get("kb_documents")),
+        )
         zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))

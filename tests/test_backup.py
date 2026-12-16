@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import importlib
 import json
 import sys
@@ -14,11 +15,14 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 from astrbot.core.backup.importer import AstrBotImporter
 from astrbot.core.db.sqlite import SQLiteDatabase
+from astrbot.core.db.vec_db.faiss_impl.document_storage import DocumentStorage
 from astrbot.core.knowledge_base.kb_db_sqlite import KBSQLiteDatabase
+from astrbot.core.knowledge_base.models import KnowledgeBase
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT.parent))
 plugin = importlib.import_module(f'{ROOT.name}.main')
+archive_mod = importlib.import_module(f'{ROOT.name}.archive')
 
 
 def properties(href, size, status="200 OK"):
@@ -847,3 +851,200 @@ class BackupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.bot.clear_logs()).status_code, 200)
         after = json.loads((await self.bot.get_logs()).body)
         self.assertEqual(after['items'], [])
+
+    async def test_create_archive_flushes_matching_shared_preferences(self):
+        async def flush_into_db():
+            await self.db.insert_preference_or_update(
+                'global', 'global', 'theme', {'val': 'dark'}
+            )
+
+        matching_sp = SimpleNamespace(
+            db_helper=self.db,
+            flush=AsyncMock(side_effect=flush_into_db),
+        )
+        target = self.data / 'sp_flush.zip'
+        with patch.object(archive_mod, 'sp', matching_sp):
+            await archive_mod.create_archive(
+                self.data,
+                target,
+                self.db,
+                self.kb_manager,
+                include_temp=False,
+            )
+        matching_sp.flush.assert_awaited_once()
+        with ZipFile(target) as zf:
+            main_data = json.loads(zf.read('databases/main_db.json'))
+        self.assertTrue(
+            any(
+                row.get('key') == 'theme' and row.get('value') == {'val': 'dark'}
+                for row in main_data.get('preferences', [])
+            )
+        )
+
+        other_sp = SimpleNamespace(
+            db_helper=object(),
+            flush=AsyncMock(),
+        )
+        other_target = self.data / 'sp_other.zip'
+        with patch.object(archive_mod, 'sp', other_sp):
+            await archive_mod.create_archive(
+                self.data,
+                other_target,
+                self.db,
+                self.kb_manager,
+                include_temp=False,
+            )
+        other_sp.flush.assert_not_awaited()
+
+    async def test_create_archive_exports_unloaded_kb_and_validates_kb_integrity(self):
+        kb_root = self.data / 'knowledge_base'
+        kb_dir = kb_root / 'kb-unloaded'
+        media_dir = kb_dir / 'medias' / 'kb-unloaded'
+        media_dir.mkdir(parents=True)
+        (kb_dir / 'index.faiss').write_bytes(b'faiss-bytes')
+        (media_dir / 'pic.png').write_bytes(b'png-bytes')
+
+        async with self.kb_manager.kb_db.get_db() as session, session.begin():
+            session.add(KnowledgeBase(kb_id='kb-unloaded', kb_name='Unloaded'))
+
+        storage = DocumentStorage(str(kb_dir / 'doc.db'))
+        await storage.initialize()
+        try:
+            await storage.insert_document('c1', 'hello', {'k': 'v'})
+        finally:
+            await storage.close()
+
+        target = self.data / 'unloaded_kb.zip'
+        await archive_mod.create_archive(
+            self.data,
+            target,
+            self.db,
+            self.kb_manager,
+            include_temp=False,
+        )
+        with ZipFile(target) as zf:
+            namelist = zf.namelist()
+            self.assertEqual(len(namelist), len(set(namelist)))
+            doc_bytes = zf.read('databases/kb_kb-unloaded/documents.json')
+            docs = json.loads(doc_bytes)['documents']
+            self.assertEqual([d['doc_id'] for d in docs], ['c1'])
+            self.assertEqual(zf.read('databases/kb_kb-unloaded/index.faiss'), b'faiss-bytes')
+            self.assertEqual(
+                zf.read('files/kb_media/kb-unloaded/medias/kb-unloaded/pic.png'),
+                b'png-bytes',
+            )
+            manifest = json.loads(zf.read('manifest.json'))
+            expected_sha = f"sha256:{hashlib.sha256(doc_bytes).hexdigest()}"
+            self.assertEqual(
+                manifest['checksums']['databases/kb_kb-unloaded/documents.json'],
+                expected_sha,
+            )
+            self.assertEqual(
+                manifest['tables']['kb_documents']['kb-unloaded'], 'documents'
+            )
+            self.assertEqual(
+                manifest['files']['kb_media']['kb-unloaded'], ['pic.png']
+            )
+            self.assertTrue(manifest['has_knowledge_bases'])
+
+        # Missing doc.db alongside existing index.faiss must fail instead of exporting empty docs.
+        (kb_dir / 'doc.db').unlink()
+        with self.assertRaises(FileNotFoundError):
+            await archive_mod.create_archive(
+                self.data,
+                self.data / 'missing_doc_db.zip',
+                self.db,
+                self.kb_manager,
+                include_temp=False,
+            )
+
+        # Unsafe kb_id in metadata must be rejected.
+        bad_kb = KBSQLiteDatabase(str(self.data / 'bad_kb' / 'kb.db'))
+        await bad_kb.initialize()
+        self.addAsyncCleanup(bad_kb.engine.dispose)
+        async with bad_kb.get_db() as session, session.begin():
+            session.add(KnowledgeBase(kb_id='../escape', kb_name='Bad'))
+        with self.assertRaises(ValueError):
+            await archive_mod.create_archive(
+                self.data,
+                self.data / 'unsafe_kb.zip',
+                self.db,
+                SimpleNamespace(kb_db=bad_kb, kb_insts={}),
+                include_temp=False,
+            )
+
+        # v4.30.4+ exporter signature forwards kb_dir, expect_documents, and exported_kb_dirs.
+        recorded: dict = {}
+
+        class FakeModernExporter:
+            def __init__(self, main_db, kb_manager):
+                self.checksums = {}
+
+            def _add_checksum(self, member, content):
+                self.checksums[member] = 'sha256:test'
+
+            def _model_to_dict(self, row):
+                return {}
+
+            async def _export_kb_documents(
+                self, kb_helper, kb_dir=None, *, expect_documents=False
+            ):
+                recorded['docs'] = (kb_helper, kb_dir, expect_documents)
+                return {'documents': []}
+
+            async def _export_faiss_index(self, zf, kb_helper, kb_id, kb_dir=None):
+                recorded['faiss'] = (kb_helper, kb_id, kb_dir)
+
+            async def _export_kb_media_files(self, zf, kb_helper, kb_id, kb_dir=None):
+                recorded['media'] = (kb_helper, kb_id, kb_dir)
+
+            async def _export_attachments(self, zf, attachments):
+                pass
+
+            def _generate_manifest(
+                self, main_data, kb_meta_data, dir_stats=None, *, exported_kb_dirs=None
+            ):
+                recorded['manifest'] = exported_kb_dirs
+                return {
+                    'has_config': False,
+                    'has_knowledge_bases': True,
+                    'directories': list((dir_stats or {}).keys()),
+                }
+
+        with patch.object(archive_mod, 'AstrBotExporter', FakeModernExporter):
+            await archive_mod.create_archive(
+                self.data,
+                self.data / 'modern_dispatch.zip',
+                self.db,
+                self.kb_manager,
+                include_temp=False,
+            )
+        self.assertEqual(recorded['docs'], (None, kb_dir, True))
+        self.assertEqual(recorded['faiss'], (None, 'kb-unloaded', kb_dir))
+        self.assertEqual(recorded['media'], (None, 'kb-unloaded', kb_dir))
+        self.assertEqual(recorded['manifest'], {'kb-unloaded': kb_dir})
+
+    async def test_manifest_has_config_with_mcp_server_only(self):
+        cmd_cfg = self.data / 'cmd_config.json'
+        if cmd_cfg.exists():
+            cmd_cfg.unlink()
+        mcp_bytes = b'{"mcpServers": {}}'
+        (self.data / 'mcp_server.json').write_bytes(mcp_bytes)
+
+        target = self.data / 'mcp_only.zip'
+        await archive_mod.create_archive(
+            self.data,
+            target,
+            self.db,
+            self.kb_manager,
+            include_temp=False,
+        )
+        with ZipFile(target) as zf:
+            self.assertIn('config/mcp_server.json', zf.namelist())
+            manifest = json.loads(zf.read('manifest.json'))
+            expected_sha = f"sha256:{hashlib.sha256(mcp_bytes).hexdigest()}"
+            self.assertEqual(
+                manifest['checksums']['config/mcp_server.json'],
+                expected_sha,
+            )
+            self.assertTrue(manifest['has_config'])
